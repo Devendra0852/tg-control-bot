@@ -263,7 +263,7 @@ async def trigger_batch(uid, context):
     )
 
 
-# ================= AUTH EVENT LOOP (Persistent Login Sessions) =================
+# ================= AUTH EVENT LOOP =================
 async def cleanup_pending():
     while True:
         await asyncio.sleep(300)
@@ -332,19 +332,30 @@ def progress():
 
     if data.get("status") in ("done", "done_with_errors"):
         uid = job["user_id"]
-        set_user(
-            uid,
-            done_json=json.dumps(data.get("done_ids", [])),
-            next_start=job["end_idx"]
-        )
         done_cnt = data.get("done", 0)
-        fail_cnt = data.get("total", 0) - done_cnt
-        send_tg_sync(
-            uid,
-            f"✅ Batch poora: {job['start_idx'] + 1}–{job['end_idx']}\n"
-            f"Done: {done_cnt} | Fail: {fail_cnt}\n"
-            f"Agla batch shuru karne ke liye /start dabao."
-        )
+        total_cnt = data.get("total", 0)
+        fail_cnt = total_cnt - done_cnt
+
+        # ✅ FIX: Sirf tab next_start badhao jab actually kuch videos process hue hon.
+        # Agar 0 done hue aur total mein fail hue, to next_start wahi rakho taaki retry ho sake.
+        if done_cnt > 0:
+            set_user(
+                uid,
+                done_json=json.dumps(data.get("done_ids", [])),
+                next_start=job["end_idx"]
+            )
+            msg = (
+                f"✅ Batch poora: {job['start_idx'] + 1}–{job['end_idx']}\n"
+                f"Done: {done_cnt} | Fail: {fail_cnt}\n"
+                f"Agla batch shuru karne ke liye /start dabao."
+            )
+        else:
+            msg = (
+                f"⚠️ Batch fail: {job['start_idx'] + 1}–{job['end_idx']}\n"
+                f"Done: 0 | Fail: {fail_cnt}\n"
+                f"Koi video process nahi hua. Dobara try karne ke liye /start dabao."
+            )
+        send_tg_sync(uid, msg)
     return jsonify({"ok": True})
 
 
@@ -456,21 +467,6 @@ def api_send_code():
 
         try:
             sent = await client.send_code_request(phone)
-            info["phone"] = phone
-            info["phone_code_hash"] = sent.phone_code_hash
-            info["last_sent_at"] = time.time()
-            info.pop("partial_session", None)
-            return {"ok": True}
-        except errors.PhoneCodeExpiredError:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            info["client"] = None
-            fresh = TelegramClient(StringSession(), info["api_id"], info["api_hash"])
-            await fresh.connect()
-            info["client"] = fresh
-            sent = await fresh.send_code_request(phone)
             info["phone"] = phone
             info["phone_code_hash"] = sent.phone_code_hash
             info["last_sent_at"] = time.time()
@@ -953,7 +949,6 @@ def main():
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=run_auth_loop, daemon=True).start()
 
-    # Python 3.14 + PTB v22 ke liye main thread me event loop set karna zaroori hai
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
