@@ -6,6 +6,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 import requests
 import nacl.public
 from flask import Flask, request, jsonify, Response
@@ -14,7 +15,7 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, filters, ContextTypes
 )
-from telethon import TelegramClient
+from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
 
@@ -34,6 +35,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 DB = "users.db"
 
 pending_web = {}
+AUTH_LOOP = None
 
 
 # ================= DATABASE =================
@@ -112,13 +114,14 @@ def set_user(uid, **kw):
     """, (
         uid, u.get("github_token"), u.get("repo_full_name"), u.get("tg_session"),
         u.get("tg_api_id"), u.get("tg_api_hash"), u.get("source"), u.get("target"),
-        u.get("playlist_json", "[]"), u.get("done_json", "[]"), u.get("next_start", 0)
+        u.get("playlist_json") or "[]", u.get("done_json") or "[]",
+        int(u.get("next_start") or 0)
     ))
     conn.commit()
     conn.close()
 
 
-# ================= TELEGRAM HTTP HELPER (Flask thread se safe) =================
+# ================= TELEGRAM HTTP HELPER =================
 def send_tg_sync(chat_id, text):
     try:
         requests.post(
@@ -195,7 +198,7 @@ async def trigger_batch(uid, context):
         await context.bot.send_message(uid, "⚠️ Playlist khali hai. File upload karo ya Auto Scan chalao.")
         return
 
-    start = int(u.get("next_start", 0))
+    start = int(u.get("next_start") or 0)
     end = min(start + 50, len(playlist))
     if start >= len(playlist):
         await context.bot.send_message(uid, "🎉 Saare batches poore ho chuke hain.")
@@ -226,7 +229,10 @@ async def trigger_batch(uid, context):
         set_secret_sync(repo, token, "TG_SESSION", u["tg_session"])
         set_secret_sync(repo, token, "TG_SOURCE", str(u["source"]))
         set_secret_sync(repo, token, "TG_TARGET", str(u["target"]))
-        set_secret_sync(repo, token, "TG_PLAYLIST", base64.b64encode(u["playlist_json"].encode()).decode())
+        set_secret_sync(
+            repo, token, "TG_PLAYLIST",
+            base64.b64encode((u.get("playlist_json") or "[]").encode()).decode()
+        )
 
         inputs = {
             "start": str(start),
@@ -255,6 +261,41 @@ async def trigger_batch(uid, context):
         f"🚀 Batch shuru: {start + 1}–{end}\n"
         f"Ab phone/laptop band kar sakte ho. Kaam GitHub cloud par chalega."
     )
+
+
+# ================= AUTH EVENT LOOP (Persistent Login Sessions) =================
+async def cleanup_pending():
+    while True:
+        await asyncio.sleep(300)
+        now = time.time()
+        for token, info in list(pending_web.items()):
+            if now - info.get("created_at", now) > 1800:
+                client = info.get("client")
+                if client:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                pending_web.pop(token, None)
+
+
+def run_auth_loop():
+    global AUTH_LOOP
+    AUTH_LOOP = asyncio.new_event_loop()
+    asyncio.set_event_loop(AUTH_LOOP)
+    AUTH_LOOP.create_task(cleanup_pending())
+    AUTH_LOOP.run_forever()
+
+
+def run_auth(coro, timeout=60):
+    for _ in range(100):
+        if AUTH_LOOP is not None:
+            break
+        time.sleep(0.05)
+    if AUTH_LOOP is None:
+        raise RuntimeError("Auth loop not started")
+    fut = asyncio.run_coroutine_threadsafe(coro, AUTH_LOOP)
+    return fut.result(timeout=timeout)
 
 
 # ================= FLASK WEB SERVER =================
@@ -314,18 +355,20 @@ LOGIN_HTML = """<!doctype html>
 body{font-family:sans-serif;background:#111;color:#fff;padding:20px;max-width:420px;margin:auto}
 input,button{width:100%;padding:12px;margin:8px 0;border-radius:8px;border:1px solid #444;font-size:16px;box-sizing:border-box}
 button{background:#2ea6ff;color:#fff;border:0;font-weight:bold}
+button.secondary{background:#555}
 .box{background:#1e1e1e;padding:20px;border-radius:12px}
 #msg{margin-top:12px;font-weight:bold;color:#4caf50;word-break:break-word}
 </style></head>
 <body><div class="box">
 <h2>🔐 Safe Telegram Login</h2>
-<p style="color:#aaa;font-size:14px">OTP yahan browser me daalein, Telegram chat me nahi. Isse block nahi lagega.</p>
+<p style="color:#aaa;font-size:14px">OTP yahan browser me daalein, Telegram chat me nahi. Code aane ke turant baad daalein (1-2 min me expire hota hai).</p>
 <input id="phone" placeholder="+91xxxxxxxxxx">
 <button onclick="sendCode()">1. Send OTP</button>
 <input id="code" placeholder="OTP Code (5 digits)">
 <button onclick="verifyCode()">2. Verify OTP</button>
 <input id="pwd" type="password" placeholder="2FA Password (agar ho)">
 <button onclick="verify2FA()">3. Verify 2FA</button>
+<button class="secondary" onclick="sendCode()">4. Resend OTP (agar expire ho gaya)</button>
 <div id="msg"></div>
 </div>
 <script>
@@ -342,46 +385,38 @@ async function post(url, body){
     return {ok:false, error:"Network error: " + e};
   }
 }
-async function sendCode(){
+function setMsg(text, color){
   const msg = document.getElementById("msg");
-  msg.style.color = "#ffb300";
-  msg.innerText = "OTP bhej raha hoon...";
+  msg.style.color = color;
+  msg.innerText = text;
+}
+async function sendCode(){
+  setMsg("OTP bhej raha hoon...", "#ffb300");
   const res = await post("/api/send_code", {token, phone: document.getElementById("phone").value});
   if(res.ok){
-    msg.style.color = "#4caf50";
-    msg.innerText = "✅ OTP bhej diya! Ab OTP daal kar Verify karo.";
+    setMsg("✅ OTP bhej diya! Ab OTP daal kar Verify karo.", "#4caf50");
   } else {
-    msg.style.color = "#f44336";
-    msg.innerText = "❌ " + (res.error || "Error");
+    setMsg("❌ " + (res.error || "Error"), "#f44336");
   }
 }
 async function verifyCode(){
-  const msg = document.getElementById("msg");
-  msg.style.color = "#ffb300";
-  msg.innerText = "Verify kar raha hoon...";
+  setMsg("Verify kar raha hoon...", "#ffb300");
   const res = await post("/api/verify_code", {token, code: document.getElementById("code").value});
   if(res.need_2fa){
-    msg.style.color = "#ffb300";
-    msg.innerText = "🔒 2FA password daalo aur 'Verify 2FA' dabao.";
+    setMsg("🔒 2FA password daalo aur 'Verify 2FA' dabao.", "#ffb300");
   } else if(res.ok){
-    msg.style.color = "#4caf50";
-    msg.innerText = "🎉 Login ho gaya! Telegram bot par wapas jao.";
+    setMsg("🎉 Login ho gaya! Telegram bot par wapas jao.", "#4caf50");
   } else {
-    msg.style.color = "#f44336";
-    msg.innerText = "❌ " + (res.error || "Error");
+    setMsg("❌ " + (res.error || "Error"), "#f44336");
   }
 }
 async function verify2FA(){
-  const msg = document.getElementById("msg");
-  msg.style.color = "#ffb300";
-  msg.innerText = "2FA verify kar raha hoon...";
+  setMsg("2FA verify kar raha hoon...", "#ffb300");
   const res = await post("/api/verify_2fa", {token, password: document.getElementById("pwd").value});
   if(res.ok){
-    msg.style.color = "#4caf50";
-    msg.innerText = "🎉 2FA Login ho gaya! Telegram bot par wapas jao.";
+    setMsg("🎉 2FA Login ho gaya! Telegram bot par wapas jao.", "#4caf50");
   } else {
-    msg.style.color = "#f44336";
-    msg.innerText = "❌ " + (res.error || "Error");
+    setMsg("❌ " + (res.error || "Error"), "#f44336");
   }
 }
 </script></body></html>"""
@@ -405,20 +440,50 @@ def api_send_code():
     info = pending_web[token]
 
     async def _send():
+        nonlocal info
+        client = info.get("client")
+        if client is not None:
+            try:
+                if client.is_connected():
+                    await client.disconnect()
+            except Exception:
+                pass
+            info["client"] = None
+
         client = TelegramClient(StringSession(), info["api_id"], info["api_hash"])
         await client.connect()
+        info["client"] = client
+
         try:
             sent = await client.send_code_request(phone)
-            return sent.phone_code_hash
-        finally:
-            await client.disconnect()
+            info["phone"] = phone
+            info["phone_code_hash"] = sent.phone_code_hash
+            info["last_sent_at"] = time.time()
+            info.pop("partial_session", None)
+            return {"ok": True}
+        except errors.PhoneCodeExpiredError:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            info["client"] = None
+            fresh = TelegramClient(StringSession(), info["api_id"], info["api_hash"])
+            await fresh.connect()
+            info["client"] = fresh
+            sent = await fresh.send_code_request(phone)
+            info["phone"] = phone
+            info["phone_code_hash"] = sent.phone_code_hash
+            info["last_sent_at"] = time.time()
+            info.pop("partial_session", None)
+            return {"ok": True}
+        except errors.FloodWaitError as e:
+            return {"ok": False, "error": f"Telegram ne roka hai. {e.seconds} second baad try karo."}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     try:
-        phash = asyncio.run(_send())
-        info["phone"] = phone
-        info["phone_code_hash"] = phash
-        info.pop("partial_session", None)
-        return jsonify({"ok": True})
+        res = run_auth(_send())
+        return jsonify(res)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
 
@@ -429,32 +494,54 @@ def api_verify_code():
     token = data.get("token")
     code = (data.get("code") or "").replace(" ", "")
     info = pending_web.get(token)
-    if not info or not info.get("phone_code_hash"):
+    if not info or not info.get("phone_code_hash") or not info.get("client"):
         return jsonify({"ok": False, "error": "Pehle Send OTP dabao."})
 
     async def _verify():
-        client = TelegramClient(StringSession(), info["api_id"], info["api_hash"])
-        await client.connect()
+        nonlocal info
+        client = info.get("client")
+        if client is None or not client.is_connected():
+            return {"ok": False, "error": "Session khatam ho gaya. Send OTP dobara dabao."}
+
         try:
             await client.sign_in(
                 phone=info["phone"],
                 code=code,
                 phone_code_hash=info["phone_code_hash"]
             )
-            return {"ok": True, "session": client.session.save()}
+            sess = client.session.save()
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            info["client"] = None
+            return {"ok": True, "session": sess}
         except SessionPasswordNeededError:
-            return {"ok": False, "need_2fa": True, "partial_session": client.session.save()}
-        finally:
-            await client.disconnect()
+            info["partial_session"] = client.session.save()
+            return {"ok": False, "need_2fa": True}
+        except errors.PhoneCodeExpiredError:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            info["client"] = None
+            info["phone_code_hash"] = None
+            return {"ok": False, "error": "OTP expire ho gaya hai. 'Send OTP' dobara dabao."}
+        except errors.PhoneCodeInvalidError:
+            return {"ok": False, "error": "Galat code. Sahi code daalo ya 'Send OTP' dobara dabao."}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     try:
-        res = asyncio.run(_verify())
+        res = run_auth(_verify())
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
 
     if res.get("need_2fa"):
-        info["partial_session"] = res["partial_session"]
         return jsonify({"ok": False, "need_2fa": True})
+
+    if not res.get("ok"):
+        return jsonify({"ok": False, "error": res.get("error", "Error")})
 
     uid = info["uid"]
     set_user(
@@ -478,23 +565,41 @@ def api_verify_2fa():
         return jsonify({"ok": False, "error": "Pehle OTP verify karo."})
 
     async def _verify_2fa():
-        client = TelegramClient(StringSession(info["partial_session"]), info["api_id"], info["api_hash"])
-        await client.connect()
+        nonlocal info
+        client = info.get("client")
+        if client is None or not client.is_connected():
+            client = TelegramClient(
+                StringSession(info["partial_session"]),
+                info["api_id"],
+                info["api_hash"]
+            )
+            await client.connect()
+            info["client"] = client
+
         try:
             await client.sign_in(password=pwd)
-            return client.session.save()
-        finally:
-            await client.disconnect()
+            sess = client.session.save()
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            info["client"] = None
+            return {"ok": True, "session": sess}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     try:
-        sess = asyncio.run(_verify_2fa())
+        res = run_auth(_verify_2fa())
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
+
+    if not res.get("ok"):
+        return jsonify({"ok": False, "error": res.get("error", "Error")})
 
     uid = info["uid"]
     set_user(
         uid,
-        tg_session=sess,
+        tg_session=res["session"],
         tg_api_id=info["api_id"],
         tg_api_hash=info["api_hash"]
     )
@@ -634,13 +739,23 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("❌ Render me DEFAULT_API_ID aur DEFAULT_API_HASH set karo.")
             return
         token = secrets.token_urlsafe(16)
-        pending_web[token] = {"uid": uid, "api_id": api_id, "api_hash": api_hash}
+        pending_web[token] = {
+            "uid": uid,
+            "api_id": api_id,
+            "api_hash": api_hash,
+            "client": None,
+            "phone": None,
+            "phone_code_hash": None,
+            "created_at": time.time(),
+            "last_sent_at": 0,
+        }
         url = f"{PUBLIC_URL}/login?token={token}"
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Safe Login Page", url=url)]])
         await q.edit_message_text(
             "📱 **Safe Web Login**\n\n"
             "Neeche button dabao, browser khulega. Wahan phone number aur OTP daalo.\n"
-            "OTP Telegram chat me nahi jayega, isliye block nahi lagega!",
+            "OTP Telegram chat me nahi jayega, isliye block nahi lagega!\n\n"
+            "⚠️ Code aane ke 1-2 minute ke andar daal dena, warna expire ho jata hai.",
             reply_markup=kb,
             parse_mode="Markdown"
         )
@@ -679,13 +794,21 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Source: `{u.get('source') or '❌'}`\n"
             f"Target: `{u.get('target') or '❌'}`\n"
             f"Playlist: {len(pl)} videos\n"
-            f"Next batch start: {u.get('next_start', 0) + 1}",
+            f"Next batch start: {int(u.get('next_start') or 0) + 1}",
             reply_markup=menu(),
             parse_mode="Markdown"
         )
 
     elif data == "logout":
-        set_user(uid, tg_session=None, tg_api_id=None, tg_api_hash=None, playlist_json="[]", done_json="[]", next_start=0)
+        set_user(
+            uid,
+            tg_session=None,
+            tg_api_id=None,
+            tg_api_hash=None,
+            playlist_json="[]",
+            done_json="[]",
+            next_start=0
+        )
         await q.edit_message_text("🚪 Telegram session aur playlist clear ho gayi.", reply_markup=menu())
 
 
@@ -828,6 +951,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     init_db()
     threading.Thread(target=run_flask, daemon=True).start()
+    threading.Thread(target=run_auth_loop, daemon=True).start()
 
     # Python 3.14 + PTB v22 ke liye main thread me event loop set karna zaroori hai
     loop = asyncio.new_event_loop()
