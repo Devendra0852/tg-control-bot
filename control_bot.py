@@ -672,16 +672,16 @@ async def post_init(application):
 
 # ================= Main =================
 def main():
-    global BOT_APP
+    global BOT_APP, BOT_LOOP
     init_db()
     threading.Thread(target=run_flask, daemon=True).start()
 
-    BOT_APP = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .build()
-    )
+    # FIX: Python 3.14 के लिए पहले event loop बनाकर सेट करना ज़रूरी है
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    BOT_LOOP = loop
+
+    BOT_APP = Application.builder().token(BOT_TOKEN).build()
     BOT_APP.add_handler(CommandHandler("start", start))
     BOT_APP.add_handler(CallbackQueryHandler(buttons))
     BOT_APP.add_handler(MessageHandler(filters.Document.ALL, file_handler))
