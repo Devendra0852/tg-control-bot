@@ -1,15 +1,15 @@
 import asyncio
 import base64
-import io
 import json
 import os
 import re
 import secrets
 import sqlite3
 import threading
+import time
 import requests
 import nacl.public
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, render_template_string
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
@@ -19,10 +19,8 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
 
-# ================= ENV (Quotes auto-clean) =================
 def env_clean(key, default=""):
-    val = os.environ.get(key, default)
-    return val.strip().strip('"').strip("'")
+    return os.environ.get(key, default).strip().strip('"').strip("'")
 
 BOT_TOKEN = env_clean("BOT_TOKEN")
 GITHUB_CLIENT_ID = env_clean("GITHUB_CLIENT_ID")
@@ -34,7 +32,6 @@ DEFAULT_API_HASH = env_clean("DEFAULT_API_HASH")
 PORT = int(os.environ.get("PORT", "10000"))
 DB = "users.db"
 
-# ================= DB =================
 def db():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -120,7 +117,7 @@ def set_secret_sync(repo, token, key, value):
         headers=gh(token), timeout=20
     )
     if r1.status_code != 200:
-        raise Exception(f"Public key error: {r1.status_code} {r1.text[:120]}")
+        raise Exception(f"Public key error: {r1.status_code}")
     pk = r1.json()
     pub = nacl.public.PublicKey(base64.b64decode(pk["key"]))
     enc = base64.b64encode(nacl.public.SealedBox(pub).encrypt(value.encode())).decode()
@@ -131,7 +128,7 @@ def set_secret_sync(repo, token, key, value):
         timeout=20
     )
     if r2.status_code not in (201, 204):
-        raise Exception(f"Secret {key} error: {r2.status_code} {r2.text[:120]}")
+        raise Exception(f"Secret {key} error: {r2.status_code}")
 
 def ensure_repo_sync(uid):
     u = get_user(uid)
@@ -140,7 +137,6 @@ def ensure_repo_sync(uid):
     owner = me["login"]
     name = f"tg-backup-{uid}"
     repo = f"{owner}/{name}"
-
     r = requests.get(f"https://api.github.com/repos/{repo}", headers=gh(token), timeout=20)
     if r.status_code == 404:
         gen = requests.post(
@@ -159,44 +155,25 @@ async def ensure_repo(uid):
 
 async def trigger_batch(uid, context):
     u = get_user(uid)
-    if not u:
-        await context.bot.send_message(uid, "⚠️ Pehle /start dabao.")
+    if not u or not u.get("tg_session") or not u.get("source") or not u.get("target"):
+        await context.bot.send_message(uid, "⚠️ Pehle Login, Source aur Target set karo.")
         return
-    if not u.get("github_token"):
-        await context.bot.send_message(uid, "⚠️ Pehle 'Gmail/GitHub jodo' dabao.")
-        return
-    if not u.get("tg_session") or not u.get("source") or not u.get("target"):
-        await context.bot.send_message(uid, "⚠️ Login, Source aur Target teeno set karo.")
-        return
-
     playlist = json.loads(u.get("playlist_json") or "[]")
     if not playlist:
-        await context.bot.send_message(uid, "⚠️ Playlist khali hai. File upload karo ya Auto Scan chalao.")
+        await context.bot.send_message(uid, "⚠️ Playlist khali hai.")
         return
-
     start = u.get("next_start", 0)
     end = min(start + 50, len(playlist))
     if start >= len(playlist):
         await context.bot.send_message(uid, "🎉 Saare batches ho chuke hain.")
         return
-
-    repo = u.get("repo_full_name")
-    if not repo:
-        try:
-            repo = await ensure_repo(uid)
-        except Exception as e:
-            await context.bot.send_message(uid, f"❌ GitHub repo error: {e}")
-            return
-
+    repo = u.get("repo_full_name") or await ensure_repo(uid)
     job_token = secrets.token_urlsafe(18)
     conn = db()
-    conn.execute(
-        "INSERT INTO jobs (job_token, user_id, start_idx, end_idx, total) VALUES (?, ?, ?, ?, ?)",
-        (job_token, uid, start, end, end - start)
-    )
+    conn.execute("INSERT INTO jobs (job_token, user_id, start_idx, end_idx, total) VALUES (?, ?, ?, ?, ?)",
+                 (job_token, uid, start, end, end - start))
     conn.commit()
     conn.close()
-
     token = u["github_token"]
 
     def dispatch_sync():
@@ -205,43 +182,30 @@ async def trigger_batch(uid, context):
         set_secret_sync(repo, token, "TG_SESSION", u["tg_session"])
         set_secret_sync(repo, token, "TG_SOURCE", str(u["source"]))
         set_secret_sync(repo, token, "TG_TARGET", str(u["target"]))
-        set_secret_sync(
-            repo, token, "TG_PLAYLIST",
-            base64.b64encode(u["playlist_json"].encode()).decode()
-        )
-
+        set_secret_sync(repo, token, "TG_PLAYLIST", base64.b64encode(u["playlist_json"].encode()).decode())
         inputs = {
-            "start": str(start),
-            "end": str(end),
+            "start": str(start), "end": str(end),
             "skip_ids": base64.b64encode((u.get("done_json") or "[]").encode()).decode(),
-            "webhook_url": f"{PUBLIC_URL}/progress",
-            "job_token": job_token,
+            "webhook_url": f"{PUBLIC_URL}/progress", "job_token": job_token,
         }
         r = requests.post(
             f"https://api.github.com/repos/{repo}/actions/workflows/batch.yml/dispatches",
-            headers=gh(token),
-            json={"ref": "main", "inputs": inputs},
-            timeout=30
+            headers=gh(token), json={"ref": "main", "inputs": inputs}, timeout=30
         )
         if r.status_code != 204:
-            raise Exception(f"Workflow dispatch fail: {r.status_code} {r.text[:150]}")
+            raise Exception(f"Workflow error: {r.status_code}")
 
     try:
         await asyncio.to_thread(dispatch_sync)
+        await context.bot.send_message(uid, f"🚀 Batch shuru: {start+1}–{end}\nAb phone band kar sakte ho.")
     except Exception as e:
-        await context.bot.send_message(uid, f"❌ Batch trigger error: {e}")
-        return
+        await context.bot.send_message(uid, f"❌ Batch error: {e}")
 
-    await context.bot.send_message(
-        uid,
-        f"🚀 Batch shuru: {start+1}–{end}\n"
-        f"Ab phone band kar sakte ho. Kaam GitHub cloud par chalega."
-    )
-
-# ================= Flask Webhook =================
+# ================= Safe Web Login & Flask =================
 app_flask = Flask(__name__)
 BOT_APP = None
 BOT_LOOP = None
+pending_web = {}  # token -> dict(client, phone, hash, uid, api_id, api_hash)
 
 @app_flask.route("/health")
 def health():
@@ -256,43 +220,152 @@ def progress():
     if not job:
         conn.close()
         return jsonify({"ok": False}), 404
-
-    conn.execute(
-        "UPDATE jobs SET done=?, total=?, status=?, done_ids_json=? WHERE job_token=?",
-        (
-            data.get("done", 0),
-            data.get("total", job["total"]),
-            data.get("status", "running"),
-            json.dumps(data.get("done_ids", [])),
-            token
-        )
-    )
+    conn.execute("UPDATE jobs SET done=?, total=?, status=?, done_ids_json=? WHERE job_token=?",
+                 (data.get("done", 0), data.get("total", job["total"]),
+                  data.get("status", "running"), json.dumps(data.get("done_ids", [])), token))
     conn.commit()
     conn.close()
-
     if data.get("status") in ("done", "done_with_errors"):
         uid = job["user_id"]
-        done_ids = data.get("done_ids", [])
-        set_user(
-            uid,
-            done_json=json.dumps(done_ids),
-            next_start=job["end_idx"]
-        )
+        set_user(uid, done_json=json.dumps(data.get("done_ids", [])), next_start=job["end_idx"])
         if BOT_APP and BOT_LOOP and BOT_LOOP.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    BOT_APP.bot.send_message(
-                        uid,
-                        f"✅ Batch poora: {job['start_idx']+1}–{job['end_idx']}\n"
-                        f"Done: {data.get('done')} | Fail: {data.get('total',0)-data.get('done',0)}\n"
-                        f"Agla batch shuru karne ke liye /start dabao."
-                    ),
-                    BOT_LOOP
-                )
-            except Exception as e:
-                print("Send message error:", e)
-
+            asyncio.run_coroutine_threadsafe(
+                BOT_APP.bot.send_message(
+                    uid,
+                    f"✅ Batch poora: {job['start_idx']+1}–{job['end_idx']}\n"
+                    f"Done: {data.get('done')} | Fail: {data.get('total',0)-data.get('done',0)}\n"
+                    f"Agla batch /start se shuru karo."
+                ), BOT_LOOP
+            )
     return jsonify({"ok": True})
+
+LOGIN_HTML = """
+<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Safe Telegram Login</title>
+<style>body{font-family:sans-serif;background:#111;color:#fff;padding:20px;max-width:420px;margin:auto}
+input,button{width:100%;padding:12px;margin:8px 0;border-radius:8px;border:1px solid #444;font-size:16px}
+button{background:#2ea6ff;color:#fff;border:0;font-weight:bold} .box{background:#1e1e1e;padding:20px;border-radius:12px}</style>
+</head><body><div class="box">
+<h2>🔐 Safe Telegram Login</h2>
+<p style="color:#aaa;font-size:14px">OTP yahan browser me daalein, Telegram chat me nahi. Isse block nahi lagega.</p>
+<input id="phone" placeholder="+91xxxxxxxxxx">
+<button onclick="sendCode()">1. Send OTP</button>
+<input id="code" placeholder="OTP Code (5 digits)">
+<button onclick="verifyCode()">2. Verify OTP</button>
+<input id="pwd" type="password" placeholder="2FA Password (agar ho)">
+<button onclick="verify2FA()">3. Verify 2FA</button>
+<div id="msg" style="margin-top:12px;color:#4caf50"></div>
+</div>
+<script>
+const token = new URLSearchParams(location.search).get("token");
+async function post(url, body){
+  const r = await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  return await r.json();
+}
+async function sendCode(){
+  document.getElementById("msg").innerText="Bhej raha hoon...";
+  const res = await post("/api/send_code",{token, phone:document.getElementById("phone").value});
+  document.getElementById("msg").innerText = res.ok ? "✅ OTP bhej diya! Ab OTP daalo." : "❌ " + res.error;
+}
+async function verifyCode(){
+  const res = await post("/api/verify_code",{token, code:document.getElementById("code").value});
+  if(res.need_2fa){ document.getElementById("msg").innerText="🔒 2FA password daalo."; }
+  else if(res.ok){ document.getElementById("msg").innerText="🎉 Login ho gaya! Telegram bot par wapas jao."; }
+  else { document.getElementById("msg").innerText="❌ " + res.error; }
+}
+async function verify2FA(){
+  const res = await post("/api/verify_2fa",{token, password:document.getElementById("pwd").value});
+  document.getElementById("msg").innerText = res.ok ? "🎉 2FA Login ho gaya!" : "❌ " + res.error;
+}
+</script></body></html>
+"""
+
+@app_flask.route("/login")
+def login_page():
+    return render_template_string(LOGIN_HTML)
+
+@app_flask.route("/api/send_code", methods=["POST"])
+def api_send_code():
+    data = request.json or {}
+    token = data.get("token")
+    phone = (data.get("phone") or "").replace(" ", "")
+    if not token or token not in pending_web:
+        return jsonify({"ok": False, "error": "Session expired. Bot me dobara login button dabao."})
+    if not phone.startswith("+"):
+        return jsonify({"ok": False, "error": "Number +91 se shuru hona chahiye."})
+    info = pending_web[token]
+    try:
+        async def do_send():
+            client = TelegramClient(StringSession(), info["api_id"], info["api_hash"])
+            await client.connect()
+            sent = await client.send_code_request(phone)
+            return client, sent.phone_code_hash
+        # Run in bot loop
+        fut = asyncio.run_coroutine_threadsafe(do_send(), BOT_LOOP)
+        client, phash = fut.result(timeout=30)
+        pending_web[token].update({"client": client, "phone": phone, "phone_code_hash": phash})
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+@app_flask.route("/api/verify_code", methods=["POST"])
+def api_verify_code():
+    data = request.json or {}
+    token = data.get("token")
+    code = (data.get("code") or "").replace(" ", "")
+    info = pending_web.get(token)
+    if not info or not info.get("client"):
+        return jsonify({"ok": False, "error": "Pehle OTP send karo."})
+    async def do_verify():
+        client = info["client"]
+        await client.sign_in(phone=info["phone"], code=code, phone_code_hash=info["phone_code_hash"])
+        return client
+    try:
+        fut = asyncio.run_coroutine_threadsafe(do_verify(), BOT_LOOP)
+        client = fut.result(timeout=30)
+        session_str = client.session.save()
+        uid = info["uid"]
+        set_user(uid, tg_session=session_str, tg_api_id=info["api_id"], tg_api_hash=info["api_hash"])
+        asyncio.run_coroutine_threadsafe(client.disconnect(), BOT_LOOP)
+        pending_web.pop(token, None)
+        if BOT_APP and BOT_LOOP:
+            asyncio.run_coroutine_threadsafe(
+                BOT_APP.bot.send_message(uid, "✅ Telegram account Safe Web se jud gaya! Ab /start dabao."),
+                BOT_LOOP
+            )
+        return jsonify({"ok": True})
+    except SessionPasswordNeededError:
+        return jsonify({"ok": False, "need_2fa": True})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+@app_flask.route("/api/verify_2fa", methods=["POST"])
+def api_verify_2fa():
+    data = request.json or {}
+    token = data.get("token")
+    pwd = data.get("password")
+    info = pending_web.get(token)
+    if not info or not info.get("client"):
+        return jsonify({"ok": False, "error": "Session nahi mila."})
+    async def do_2fa():
+        await info["client"].sign_in(password=pwd)
+        return info["client"]
+    try:
+        fut = asyncio.run_coroutine_threadsafe(do_2fa(), BOT_LOOP)
+        client = fut.result(timeout=30)
+        session_str = client.session.save()
+        uid = info["uid"]
+        set_user(uid, tg_session=session_str, tg_api_id=info["api_id"], tg_api_hash=info["api_hash"])
+        asyncio.run_coroutine_threadsafe(client.disconnect(), BOT_LOOP)
+        pending_web.pop(token, None)
+        if BOT_APP and BOT_LOOP:
+            asyncio.run_coroutine_threadsafe(
+                BOT_APP.bot.send_message(uid, "✅ 2FA Safe Web se login ho gaya! Ab /start dabao."),
+                BOT_LOOP
+            )
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
 
 def run_flask():
     app_flask.run(host="0.0.0.0", port=PORT)
@@ -304,27 +377,15 @@ async def github_start(update_or_msg, context):
         return requests.post(
             "https://github.com/login/device/code",
             data={"client_id": GITHUB_CLIENT_ID, "scope": "repo workflow"},
-            headers={"Accept": "application/json"},
-            timeout=20
+            headers={"Accept": "application/json"}, timeout=20
         ).json()
-
-    try:
-        r = await asyncio.to_thread(req_code)
-    except Exception as e:
-        await context.bot.send_message(uid, f"❌ GitHub start error: {e}")
-        return
-
+    r = await asyncio.to_thread(req_code)
     if "device_code" not in r:
         await context.bot.send_message(uid, f"❌ GitHub config error: {r}")
         return
-
-    context.user_data["gh_device"] = r
     await context.bot.send_message(
         uid,
-        f"🔗 GitHub kholo: {r['verification_uri']}\n"
-        f"Code: `{r['user_code']}`\n\n"
-        f"Gmail se GitHub account banao/login karo, code daalo, Authorize karo.\n"
-        f"Main khud login pakad lunga.",
+        f"🔗 GitHub kholo: {r['verification_uri']}\nCode: `{r['user_code']}`\n\nGmail se login karo aur Authorize karo.",
         parse_mode="Markdown"
     )
     asyncio.create_task(poll_github(uid, r, context))
@@ -336,48 +397,28 @@ async def poll_github(uid, r, context):
         def poll_once():
             return requests.post(
                 "https://github.com/login/oauth/access_token",
-                data={
-                    "client_id": GITHUB_CLIENT_ID,
-                    "device_code": r["device_code"],
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
-                },
-                headers={"Accept": "application/json"},
-                timeout=20
+                data={"client_id": GITHUB_CLIENT_ID, "device_code": r["device_code"],
+                      "grant_type": "urn:ietf:params:oauth:grant-type:device_code"},
+                headers={"Accept": "application/json"}, timeout=20
             ).json()
-        try:
-            tok = await asyncio.to_thread(poll_once)
-        except Exception:
-            continue
-
+        tok = await asyncio.to_thread(poll_once)
         if "access_token" in tok:
             set_user(uid, github_token=tok["access_token"])
-            try:
-                await ensure_repo(uid)
-                await context.bot.send_message(
-                    uid,
-                    "✅ GitHub login ho gaya aur repo ban gayi! Ab '🔐 Telegram account jodo' dabao."
-                )
-            except Exception as e:
-                await context.bot.send_message(uid, f"❌ Repo error: {e}")
+            await ensure_repo(uid)
+            await context.bot.send_message(uid, "✅ GitHub login + repo ban gayi! Ab /start dabao.")
             return
-
         err = tok.get("error")
-        if err == "authorization_pending":
-            continue
-        if err == "slow_down":
-            interval += 5
-            continue
         if err in ("expired_token", "access_denied"):
             await context.bot.send_message(uid, f"❌ GitHub login fail: {err}")
             return
+        if err == "slow_down":
+            interval += 5
 
-    await context.bot.send_message(uid, "❌ GitHub login time out. Dobara try karo.")
-
-# ================= Menu =================
+# ================= Menu & Handlers =================
 def menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔗 Gmail/GitHub jodo", callback_data="gh_login")],
-        [InlineKeyboardButton("🔐 Telegram account jodo", callback_data="tg_login")],
+        [InlineKeyboardButton("📱 Safe Web Login (Telegram)", callback_data="safe_web_login")],
         [InlineKeyboardButton("🎯 Source Channel", callback_data="set_source"),
          InlineKeyboardButton("📤 Target Channel", callback_data="set_target")],
         [InlineKeyboardButton("📂 Playlist upload", callback_data="upload_playlist")],
@@ -387,17 +428,14 @@ def menu():
     ])
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("tg_step", None)
-    context.user_data.pop("awaiting", None)
     await update.message.reply_text(
-        "👋 **Backup Bot**\n\n"
+        "👋 **Backup Bot (Safe Mode)**\n\n"
         "1) Gmail/GitHub jodo\n"
-        "2) Telegram account jodo\n"
-        "3) Source/Target/Playlist\n"
-        "4) Batch shuru karo → phone band karke so jao\n\n"
-        "⚠️ Sirf apne hi content/channel recovery ke liye use karo.",
-        reply_markup=menu(),
-        parse_mode="Markdown"
+        "2) 📱 Safe Web Login se Telegram account jodo (OTP chat me nahi!)\n"
+        "3) Source/Target/Playlist set karo\n"
+        "4) Batch shuru karo\n\n"
+        "⚠️ Sirf apne content/recovery ke liye use karo.",
+        reply_markup=menu(), parse_mode="Markdown"
     )
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -407,14 +445,24 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data
 
     if data == "gh_login":
-        await q.edit_message_text("⏳ GitHub login link ban raha hai...")
+        await q.edit_message_text("⏳ GitHub link ban raha hai...")
         await github_start(q, context)
 
-    elif data == "tg_login":
-        context.user_data["tg_step"] = "api_id"
+    elif data == "safe_web_login":
+        api_id = int(DEFAULT_API_ID) if DEFAULT_API_ID.isdigit() else 0
+        api_hash = DEFAULT_API_HASH
+        if not api_id or not api_hash:
+            await q.edit_message_text("❌ Render me DEFAULT_API_ID / DEFAULT_API_HASH set karo.")
+            return
+        token = secrets.token_urlsafe(16)
+        pending_web[token] = {"uid": uid, "api_id": api_id, "api_hash": api_hash}
+        url = f"{PUBLIC_URL}/login?token={token}"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Safe Login Page", url=url)]])
         await q.edit_message_text(
-            "🔑 API ID bhejo (my.telegram.org se), ya `default` likho:",
-            parse_mode="Markdown"
+            "📱 **Safe Web Login**\n\n"
+            "Neeche button dabao, browser khulega. Wahan phone number aur OTP daalo.\n"
+            "OTP Telegram chat me nahi jayega, isliye block nahi lagega!",
+            reply_markup=kb, parse_mode="Markdown"
         )
 
     elif data == "set_source":
@@ -426,15 +474,14 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("📤 Target channel username ya ID bhejo (jaise `@mera_channel`):", parse_mode="Markdown")
 
     elif data == "upload_playlist":
-        context.user_data["awaiting"] = "playlist"
         await q.edit_message_text("📂 Ab `playlist.json` ya `links.txt` file bhejo:")
 
     elif data == "auto_scan":
         u = get_user(uid)
         if not u or not u.get("tg_session") or not u.get("source"):
-            await q.edit_message_text("⚠️ Pehle Login aur Source set karo.")
+            await q.edit_message_text("⚠️ Pehle Safe Web Login aur Source set karo.")
             return
-        await q.edit_message_text("🔄 Auto scan shuru... (purane → naye order me)")
+        await q.edit_message_text("🔄 Auto scan shuru...")
         asyncio.create_task(auto_scan(uid, context))
 
     elif data == "start_batch":
@@ -445,17 +492,11 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         u = get_user(uid) or {}
         pl = json.loads(u.get("playlist_json") or "[]")
         await q.edit_message_text(
-            f"📊 **Status**\n"
+            f"📊 Login: {'✅' if u.get('tg_session') else '❌'}\n"
             f"GitHub: {'✅' if u.get('github_token') else '❌'}\n"
-            f"Telegram: {'✅' if u.get('tg_session') else '❌'}\n"
-            f"Source: `{u.get('source') or '❌'}`\n"
-            f"Target: `{u.get('target') or '❌'}`\n"
-            f"Playlist: {len(pl)} videos\n"
-            f"Next batch start: {u.get('next_start', 0)+1}",
-            parse_mode="Markdown"
+            f"Playlist: {len(pl)} videos\nNext: {u.get('next_start', 0)+1}"
         )
 
-# ================= Helpers =================
 def extract_ids(text):
     ids = []
     text = text.strip()
@@ -465,36 +506,28 @@ def extract_ids(text):
             if isinstance(data, dict):
                 data = data.get("videos", [])
             for item in data:
-                if isinstance(item, int):
-                    ids.append(item)
-                elif isinstance(item, str) and item.isdigit():
-                    ids.append(int(item))
+                if isinstance(item, int): ids.append(item)
+                elif isinstance(item, str) and item.isdigit(): ids.append(int(item))
                 elif isinstance(item, dict):
-                    if "message_id" in item:
-                        ids.append(int(item["message_id"]))
+                    if "message_id" in item: ids.append(int(item["message_id"]))
                     elif "link" in item:
                         m = re.search(r"t\.me/c/\d+/(\d+)", item["link"])
-                        if m:
-                            ids.append(int(m.group(1)))
+                        if m: ids.append(int(m.group(1)))
             return ids
         except Exception:
             pass
     for line in text.splitlines():
         line = line.strip()
-        if not line:
-            continue
+        if not line: continue
         m = re.search(r"t\.me/c/\d+/(\d+)", line)
-        if m:
-            ids.append(int(m.group(1)))
-        elif line.isdigit():
-            ids.append(int(line))
+        if m: ids.append(int(m.group(1)))
+        elif line.isdigit(): ids.append(int(line))
     return ids
 
 async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.message.from_user.id
     doc = update.message.document
-    if not doc:
-        return
+    if not doc: return
     fname = (doc.file_name or "").lower()
     if not (fname.endswith(".json") or fname.endswith(".txt")):
         await update.message.reply_text("❌ Sirf .json ya .txt file bhejo.")
@@ -506,18 +539,14 @@ async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ File me valid links/IDs nahi mile.")
         return
     set_user(uid, playlist_json=json.dumps(ids), done_json="[]", next_start=0)
-    context.user_data.pop("awaiting", None)
-    await update.message.reply_text(
-        f"✅ {len(ids)} videos ki list mil gayi. Ab '▶️ Batch shuru' dabao.",
-        reply_markup=menu()
-    )
+    await update.message.reply_text(f"✅ {len(ids)} videos mil gaye. Ab '▶️ Batch shuru' dabao.", reply_markup=menu())
 
 async def auto_scan(uid, context):
     u = get_user(uid)
     client = TelegramClient(StringSession(u["tg_session"]), u["tg_api_id"], u["tg_api_hash"])
     await client.connect()
     if not await client.is_user_authorized():
-        await context.bot.send_message(uid, "❌ Session expired. Dobara login karo.")
+        await context.bot.send_message(uid, "❌ Session expired. Dobara Safe Web Login karo.")
         await client.disconnect()
         return
     source = u["source"]
@@ -533,117 +562,13 @@ async def auto_scan(uid, context):
             ids.append(msg.id)
     await client.disconnect()
     set_user(uid, playlist_json=json.dumps(ids), done_json="[]", next_start=0)
-    await context.bot.send_message(
-        uid,
-        f"✅ Auto-scan complete: {len(ids)} videos (purane → naye order). Ab '▶️ Batch shuru' dabao.",
-        reply_markup=menu()
-    )
+    await context.bot.send_message(uid, f"✅ Auto-scan complete: {len(ids)} videos (purane → naye order). Ab '▶️ Batch shuru' dabao.", reply_markup=menu())
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     text = update.message.text.strip()
-    step = context.user_data.get("tg_step")
-
-    # ----- Telegram Login Flow -----
-    if step == "api_id":
-        if text.lower() == "default":
-            if not DEFAULT_API_ID:
-                await update.message.reply_text("❌ Default API ID set nahi hai. Apna API ID daalo.")
-                return
-            context.user_data["api_id"] = int(DEFAULT_API_ID)
-        else:
-            if not text.isdigit():
-                await update.message.reply_text("❌ API ID sirf number hota hai.")
-                return
-            context.user_data["api_id"] = int(text)
-        context.user_data["tg_step"] = "api_hash"
-        await update.message.reply_text("🔑 API HASH bhejo, ya `default`:", parse_mode="Markdown")
-        return
-
-    if step == "api_hash":
-        if text.lower() == "default":
-            if not DEFAULT_API_HASH:
-                await update.message.reply_text("❌ Default API HASH set nahi hai. Apna API HASH daalo.")
-                return
-            context.user_data["api_hash"] = DEFAULT_API_HASH
-        else:
-            context.user_data["api_hash"] = text
-        context.user_data["tg_step"] = "phone"
-        await update.message.reply_text("📱 Phone number bhejo (+91xxxxxxxxxx):")
-        return
-
-    if step == "phone":
-        phone = text.replace(" ", "")
-        if not phone.startswith("+"):
-            await update.message.reply_text("❌ Number + se shuru hona chahiye (jaise +91...).")
-            return
-        client = TelegramClient(
-            StringSession(),
-            context.user_data["api_id"],
-            context.user_data["api_hash"]
-        )
-        try:
-            await client.connect()
-            sent = await client.send_code_request(phone)
-            context.user_data.update({
-                "tg_client": client,
-                "tg_phone": phone,
-                "tg_hash": sent.phone_code_hash,
-                "tg_step": "otp"
-            })
-            await update.message.reply_text("📨 OTP bhejo jo Telegram par aaya hai:")
-        except Exception as e:
-            await update.message.reply_text(f"❌ Code request error: {e}")
-            await client.disconnect()
-        return
-
-    if step == "otp":
-        client = context.user_data.get("tg_client")
-        try:
-            await client.sign_in(
-                phone=context.user_data["tg_phone"],
-                code=text.replace(" ", ""),
-                phone_code_hash=context.user_data["tg_hash"]
-            )
-        except SessionPasswordNeededError:
-            context.user_data["tg_step"] = "2fa"
-            await update.message.reply_text("🔒 2FA password bhejo:")
-            return
-        except Exception as e:
-            await update.message.reply_text(f"❌ OTP error: {e}")
-            return
-
-        set_user(
-            uid,
-            tg_session=client.session.save(),
-            tg_api_id=context.user_data["api_id"],
-            tg_api_hash=context.user_data["api_hash"]
-        )
-        await client.disconnect()
-        context.user_data.pop("tg_step", None)
-        await update.message.reply_text("✅ Telegram account jud gaya!", reply_markup=menu())
-        return
-
-    if step == "2fa":
-        client = context.user_data.get("tg_client")
-        try:
-            await client.sign_in(password=text)
-        except Exception as e:
-            await update.message.reply_text(f"❌ Password error: {e}")
-            return
-        set_user(
-            uid,
-            tg_session=client.session.save(),
-            tg_api_id=context.user_data["api_id"],
-            tg_api_hash=context.user_data["api_hash"]
-        )
-        await client.disconnect()
-        context.user_data.pop("tg_step", None)
-        await update.message.reply_text("✅ Telegram account jud gaya (2FA)!", reply_markup=menu())
-        return
-
-    # ----- Source / Target Set -----
     awaiting = context.user_data.get("awaiting")
+
     if awaiting == "source" or text.startswith("-100") or "t.me/c/" in text:
         if "t.me/c/" in text:
             m = re.search(r"t\.me/c/(\d+)", text)
@@ -655,7 +580,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"✅ Source set: `{source}`", reply_markup=menu(), parse_mode="Markdown")
         return
 
-    if awaiting == "target" or text.startswith("@") or text.startswith("-100"):
+    if awaiting == "target" or text.startswith("@"):
         set_user(uid, target=text)
         context.user_data.pop("awaiting", None)
         await update.message.reply_text(f"✅ Target set: `{text}`", reply_markup=menu(), parse_mode="Markdown")
@@ -663,20 +588,11 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("Samajh nahi aaya. /start dabao.", reply_markup=menu())
 
-# ================= Post Init (Event Loop Fix) =================
-async def post_init(application):
-    global BOT_LOOP
-    BOT_LOOP = asyncio.get_running_loop()
-    me = await application.bot.get_me()
-    print(f"✅ Bot started successfully: @{me.username}")
-
-# ================= Main =================
 def main():
     global BOT_APP, BOT_LOOP
     init_db()
     threading.Thread(target=run_flask, daemon=True).start()
 
-    # FIX: Python 3.14 के लिए पहले event loop बनाकर सेट करना ज़रूरी है
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     BOT_LOOP = loop
@@ -687,7 +603,7 @@ def main():
     BOT_APP.add_handler(MessageHandler(filters.Document.ALL, file_handler))
     BOT_APP.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
 
-    print("Starting polling...")
+    print("Starting polling...", flush=True)
     BOT_APP.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
